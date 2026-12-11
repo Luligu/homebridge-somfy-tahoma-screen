@@ -16,7 +16,7 @@ import {
   Units,
 } from 'homebridge';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
-import { Action, Client, Command, Device, Execution } from 'overkiz-client';
+import { Action, Client, Command, Device, Execution, ExecutionState } from 'overkiz-client';
 import { hostname } from 'os';
 import { CharacteristicDefinition, HoldPosition, MoveToPosition, addCharacteristic, createServiceAccessoryInformation, createServiceWindowCovering } from './hapCustom.js';
 import { NodeStorageManager } from 'node-persist-manager';
@@ -34,6 +34,7 @@ export class SomfyTaHomaBridgePlatform implements DynamicPlatformPlugin {
 
   // TaHoma
   tahomaClient?: Client;
+  private gatewayStatus?: { online: boolean; checkedAt: number };
 
   constructor(
     public readonly hbLog: Logger,
@@ -270,14 +271,39 @@ export class SomfyTaHomaBridgePlatform implements DynamicPlatformPlugin {
         callback(HAPStatus.SUCCESS, windowCoveringCurrentPosition);
       },
       onSetTargetPosition: async (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
-        this.log.debug('onSetTargetPosition', device.label, (windowCoveringTargetPosition = value as number));
+        const service = accessory.getService(Service.WindowCovering)!;
+        const newTarget = value as number;
+        const moving = service.getCharacteristic(Characteristic.PositionState).value !== Characteristic.PositionState.STOPPED;
+        if (moving && newTarget === windowCoveringTargetPosition) {
+          // Same target while already moving (e.g. a scene triggered twice): keep moving instead of stopping
+          this.log.debug('onSetTargetPosition', device.label, 'already moving to', newTarget, '- ignored');
+          callback(HAPStatus.SUCCESS);
+          return;
+        }
+        if ((await this.isGatewayOnline()) === false) {
+          this.log.error(`Cannot move ${device.label}: the TaHoma box is offline (not connected to the Somfy cloud)`);
+          service.updateCharacteristic(Characteristic.StatusFault, Characteristic.StatusFault.GENERAL_FAULT);
+          callback(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+          return;
+        }
+        service.updateCharacteristic(Characteristic.StatusFault, Characteristic.StatusFault.NO_FAULT);
+        const startPosition = service.getCharacteristic(Characteristic.CurrentPosition).value as number;
+        this.log.debug('onSetTargetPosition', device.label, (windowCoveringTargetPosition = newTarget));
         try {
           MoveToPosition(
             this.api,
-            accessory.getService(Service.WindowCovering)!,
+            service,
             windowCoveringTargetPosition,
             await deviceStorage.get<number>('TaHomaDuration', 26),
-            async (command) => await this.sendCommand(command, device, true),
+            async (command) =>
+              await this.sendCommand(command, device, true, () => {
+                // The command never reached the screen: stop the simulated movement and restore the real position
+                service.updateCharacteristic(Characteristic.PositionState, Characteristic.PositionState.STOPPED);
+                service.updateCharacteristic(Characteristic.CurrentPosition, startPosition);
+                service.updateCharacteristic(Characteristic.TargetPosition, startPosition);
+                service.updateCharacteristic(Characteristic.StatusFault, Characteristic.StatusFault.GENERAL_FAULT);
+                windowCoveringTargetPosition = startPosition;
+              }),
           );
           // eslint-disable-next-line @typescript-eslint/no-unused-vars
         } catch (error) {
@@ -350,7 +376,31 @@ export class SomfyTaHomaBridgePlatform implements DynamicPlatformPlugin {
     // const windowCoveringHistory = new HapHistory(log, accessory, { enableAutopilot: true, enableConfigData: true, filePath: './persist' });
   }
 
-  async sendCommand(command: string, device: Device, highPriority = false) {
+  /**
+   * Returns false when Somfy reports every TaHoma box as offline, true when one is online,
+   * undefined when the status cannot be read (then the command is sent anyway).
+   */
+  async isGatewayOnline(): Promise<boolean | undefined> {
+    if (!this.tahomaClient) return undefined;
+    if (this.gatewayStatus && Date.now() - this.gatewayStatus.checkedAt < 30 * 1000) return this.gatewayStatus.online;
+    try {
+      const gateways = (await Promise.race([
+        this.tahomaClient.getGateways(),
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ])) as any[];
+      if (!Array.isArray(gateways) || gateways.length === 0) return undefined;
+      const online = gateways.some((gateway) => gateway.alive !== false && gateway.connectivity?.status !== 'DISCONNECTED');
+      this.gatewayStatus = { online, checkedAt: Date.now() };
+      if (!online) this.log.warn(`TaHoma box ${gateways.map((gateway) => gateway.gatewayId).join(', ')} is offline`);
+      return online;
+    } catch (error) {
+      this.log.debug(`Cannot read the TaHoma box status: ${error instanceof Error ? error.message : error}`);
+      return undefined;
+    }
+  }
+
+  async sendCommand(command: string, device: Device, highPriority = false, onFailed?: () => void) {
     if (command === 'open' && !device.commands.includes('open') && device.commands.includes('rollOut')) command = 'rollOut';
     if (command === 'close' && !device.commands.includes('close') && device.commands.includes('rollUp')) command = 'rollUp';
 
@@ -358,13 +408,31 @@ export class SomfyTaHomaBridgePlatform implements DynamicPlatformPlugin {
     if (command === 'close' && !device.commands.includes('close') && device.commands.includes('down')) command = 'down';
 
     this.log.debug(`*Sending command ${command} highPriority ${highPriority} to ${device.label}`);
+    let failed = false;
+    const fail = (reason: string) => {
+      if (failed) return;
+      failed = true;
+      this.gatewayStatus = undefined;
+      this.log.error(`Command ${command} to ${device.label} failed: ${reason}`);
+      onFailed?.();
+    };
     try {
       const _command = new Command(command);
       const _action = new Action(device.deviceURL, [_command]);
       const _execution = new Execution('Sending ' + command, _action);
-      await this.tahomaClient?.execute(highPriority ? 'apply/highPriority' : 'apply', _execution);
+      // The Somfy cloud accepts the command first and reports the outcome later (e.g. FAILED / PEER_DOWN when the box is offline)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      _execution.on('update', (state: string, event: any) => {
+        if (state === ExecutionState.FAILED) fail(event?.failureType ?? 'unknown failure');
+        else this.log.debug(`Command ${command} to ${device.label}: ${state}`);
+      });
+      if (!this.tahomaClient) {
+        fail('TaHoma client not initialized');
+        return;
+      }
+      await this.tahomaClient.execute(highPriority ? 'apply/highPriority' : 'apply', _execution);
     } catch (error) {
-      this.log.error(`Error sending command error: ${error instanceof Error ? error.message : error}`);
+      fail(`${error instanceof Error ? error.message : error}`);
     }
   }
 }
